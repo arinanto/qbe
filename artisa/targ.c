@@ -11,19 +11,22 @@ int artisa_rsave[] = {
 };
 
 /* The complement, for the prologue/epilogue: emit.c walks this and saves
- * whichever ones the function actually uses (fn->reg).
+ * whichever ones the function actually uses (fn->reg). r28 is the emitter's
+ * scratch and r29-r31 are fixed-purpose, so the list stops at r27.
  */
 int artisa_csave[] = {
 	R16, R17, R18, R19, R20, R21, R22, R23,
-	R24, R25, R26, R27, R28,
+	R24, R25, R26, R27,
 	-1
 };
 
 /* Globally live: the data base, the stdout port and the stack pointer hold
- * their value for the whole run. They are above the allocatable range, so this
- * is descriptive -- QBE would not allocate them anyway.
+ * their value for the whole run. r28 is here so that the allocator leaves it
+ * alone, which is the mechanism rglob provides (see the comment in all.h);
+ * nothing keeps a value in r28 across an instruction, so it is "reserved"
+ * rather than "live".
  */
-#define RGLOB (BIT(R29) | BIT(R30) | BIT(R31))
+#define RGLOB (BIT(R28) | BIT(R29) | BIT(R30) | BIT(R31))
 
 Target T_artisa = {
 	.name = "artisa",
@@ -32,7 +35,7 @@ Target T_artisa = {
 	.fpr0 = 0,
 	.nfpr = 0,
 	.rglob = RGLOB,
-	.nrglob = 3,
+	.nrglob = 4,
 	.rsave = artisa_rsave,
 	.nrsave = {NGPS, 0},
 	.retregs = artisa_retregs,
@@ -45,8 +48,10 @@ Target T_artisa = {
 	.emitfin = artisa_emitfin,
 	.asloc = ".L",
 	.assym = "",
+	.ascmt = {{";"}, {""}},
 	.cansel = 0,
 };
 
+MAKESURE(rglob_in_range, (RGLOB & ~(BIT(R0+NGPR)-1)) == 0);
 MAKESURE(rsave_size_ok, sizeof artisa_rsave == (NGPS+1) * sizeof(int));
 MAKESURE(csave_size_ok, sizeof artisa_csave == (NCSR+1) * sizeof(int));

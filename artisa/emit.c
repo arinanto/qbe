@@ -1,19 +1,699 @@
 #include "all.h"
 
-/* QBE calls emitfin unconditionally at the end of a translation unit. ArtISA
- * images are not ELF: they are customasm text assembled by `artvm asm`, which
- * places labels and packs the container itself, so there is no section or
- * symbol table to close here. It exists so the target can be registered.
+/* ArtISA emission: assembly text for `artvm asm`, not ELF.
+ *
+ * Two-address. `add rd, rs` is `rd += rs`, so a three-address QBE instruction
+ * needs a `mov` first when the destination is not already the first source.
+ * That conversion lives here, in one place, rather than in isel.
+ *
+ * Frame layout. r31 is the stack pointer and it points at the top *occupied*
+ * slot, so a frame grows down. After the prologue:
+ *
+ *     entry r31 = S
+ *     [S-8]                 saved LR                     (wlr [r31,#-8]!)
+ *     r31 = S-8-fsz
+ *     [r31 + 8*k]           saved callee-save registers  (8 bytes each)
+ *     [r31 + 8*ncs + 8*s]   local or spill slot s        (8 bytes each)
+ *
+ * Everything is addressed from r31 with a constant offset, so r31 is the frame
+ * pointer and is only moved in the prologue and epilogue. QBE counts slots in
+ * 4-byte units; each is given 8 bytes here so that every access is 8-aligned,
+ * because the ISA traps a misaligned 8-byte access and nothing else pads for
+ * us. Frame offsets past the memory operand's 12-bit window go through a
+ * computed base in the scratch register.
+ *
+ * The scratch register is r28 (RSCR), the one register the allocator cannot
+ * hand out. It is never live across a call and never holds a value the
+ * register allocator knows about, so `mul`/`div` can use its second result.
  */
-void
-artisa_emitfin(FILE *f)
+
+/* A register reference is an enum value offset by gpr0: R0 is RXX+1, because
+ * value 0 is reserved for "no reference". The number ArtISA calls the register
+ * is the difference, so every print goes through ARN.
+ */
+#define ARN(r) ((r) - T.gpr0)
+#define SRN ARN(RSCR) /* the scratch, as an ArtISA register number */
+#define SPN ARN(R31)  /* the stack pointer, ditto */
+
+typedef struct E E;
+
+struct E {
+	FILE *f;
+	Fn *fn;
+	int slotbase; /* 8 * number of saved callee-save registers */
+	int fsz;      /* total frame size */
+};
+
+static void
+emitaddr(Con *c, int rd, FILE *f)
 {
-	(void)f;
+	char *s;
+
+	assert(c->type == CAddr);
+	s = str(c->sym.id);
+	assert(s[0] != '"');
+	/* position independent and one word: labels are ROM offsets, and the
+	 * reference itself is what has to stay inside the 19-bit window */
+	fprintf(f, "\tlpc r%d, #(%s", rd, s);
+	if (c->bits.i)
+		fprintf(f, "%+"PRId64, (int64_t)c->bits.i);
+	fputs(" - $)\n", f);
+}
+
+static int
+nbits(uint64_t u)
+{
+	int n;
+
+	for (n=0; u; u>>=1)
+		n++;
+	return n;
+}
+
+/* rd = u as a chain of ldi / shli / ori.
+ *
+ * Every immediate is kept in 0..0x3FFFF. The field is a *signed* 19-bit value
+ * that is sign-extended, so a chunk with bit 18 set would OR in all the high
+ * bits rather than the 19 low ones; 18 bits per chunk avoids that edge. The
+ * top chunk is whatever is left (<= 18 bits) and is always positive.
+ */
+static void
+ldbits(uint64_t u, int rd, FILE *f)
+{
+	uint64_t c;
+	int nb, m, j, sh;
+
+	assert(u != 0);
+	nb = nbits(u);
+	m = (nb + 17) / 18;
+	sh = 0;
+	for (j=m-1; j>=0; j--) {
+		c = (u >> (18*j)) & 0x3FFFF;
+		if (j == m-1) {
+			fprintf(f, "\tldi r%d, #%"PRIu64"\n", rd, c);
+			continue;
+		}
+		sh += 18;
+		if (c != 0 || j == 0) {
+			fprintf(f, "\tshli r%d, #%d\n", rd, sh);
+			sh = 0;
+			if (c != 0)
+				fprintf(f, "\tori r%d, #%"PRIu64"\n", rd, c);
+		}
+	}
+}
+
+/* rd = constant. Kw constants are the sign extension of their low 32 bits,
+ * which is the representation the rest of the backend assumes.
+ */
+static void
+ldcon(Con *c, int k, int rd, E *e)
+{
+	int32_t w;
+	uint64_t u;
+	int64_t v;
+
+	if (c->type == CAddr) {
+		emitaddr(c, rd, e->f);
+		return;
+	}
+	assert(c->type == CBits);
+	if (k == Kw) {
+		w = (int32_t)c->bits.i;
+		if (w >= -262144 && w < 262144) {
+			fprintf(e->f, "\tldi r%d, #%"PRId32"\n", rd, w);
+			return;
+		}
+		/* build the 32-bit pattern zero-extended, then sign-extend */
+		ldbits((uint32_t)w, rd, e->f);
+		fprintf(e->f, "\tsxtw r%d\n", rd);
+		return;
+	}
+	v = c->bits.i;
+	if (v >= -262144 && v < 262144) {
+		fprintf(e->f, "\tldi r%d, #%"PRId64"\n", rd, v);
+		return;
+	}
+	u = (uint64_t)v;
+	ldbits(u, rd, e->f);
+}
+
+static void
+movreg(int to, int from, FILE *f)
+{
+	if (to != from)
+		fprintf(f, "\tmov r%d, r%d\n", to, from);
+}
+
+/* Two-address setup for a non-commutative binary operation: the destination
+ * has to hold the first operand, and QBE is free to have put a *dying* second
+ * operand in the destination register. Copying the first operand in would then
+ * destroy the second, so stage it in the scratch first. Returns the register
+ * that now holds the second operand.
+ */
+static int
+stage2(int to, int a0, int a1, FILE *f)
+{
+	if (to == a1 && to != a0) {
+		fprintf(f, "\tmov r%d, r%d\n", SRN, a1);
+		movreg(to, a0, f);
+		return SRN;
+	}
+	movreg(to, a0, f);
+	return a1;
+}
+
+static void
+prmem(int base, int off, FILE *f)
+{
+	if (off)
+		fprintf(f, "[r%d, #%d]", base, off);
+	else
+		fprintf(f, "[r%d]", base);
+}
+
+/* Print the address part of a memory operand and return the register it is
+ * relative to, with *poff as the constant byte offset. A base that has to be
+ * computed goes into the scratch register.
+ */
+static int
+memop(Ref r, E *e, int *poff)
+{
+	Mem *m;
+	Con *c;
+	int b, o;
+
+	switch (rtype(r)) {
+	case RSlot:
+		o = e->slotbase + 8*rsval(r);
+		if (o <= 2047) {
+			*poff = o;
+			return SPN;
+		}
+		fprintf(e->f,
+			"\tmov r%d, r%d\n"
+			"\taddi r%d, #%d\n",
+			SRN, SPN, SRN, o);
+		*poff = 0;
+		return SRN;
+	case RTmp:
+		*poff = 0;
+		return ARN(r.val);
+	case RCon:
+		c = &e->fn->con[r.val];
+		if (c->type != CAddr)
+			die("artisa: constant memory address");
+		emitaddr(c, SRN, e->f);
+		*poff = 0;
+		return SRN;
+	case RMem:
+		break;
+	default:
+		die("artisa: unsupported memory operand");
+	}
+
+	m = &e->fn->mem[r.val];
+	if (!req(m->index, R))
+		die("artisa: scaled memory operands are not supported");
+	o = 0;
+	if (rtype(m->base) == RTmp) {
+		b = ARN(m->base.val);
+		if (m->offset.type != CUndef) {
+			assert(m->offset.type == CBits);
+			o = m->offset.bits.i;
+		}
+	} else if (req(m->base, R)) {
+		/* the offset carries the whole address */
+		if (m->offset.type != CAddr)
+			die("artisa: unsupported memory operand");
+		emitaddr(&m->offset, SRN, e->f);
+		b = SRN;
+	} else if (rtype(m->base) == RCon) {
+		c = &e->fn->con[m->base.val];
+		if (c->type != CAddr)
+			die("artisa: unsupported memory operand");
+		emitaddr(c, SRN, e->f);
+		b = SRN;
+		if (m->offset.type != CUndef) {
+			assert(m->offset.type == CBits);
+			o = m->offset.bits.i;
+		}
+	} else
+		die("artisa: unsupported memory operand");
+
+	if (o >= -2048 && o <= 2047) {
+		*poff = o;
+		return b;
+	}
+	/* past the 12-bit window: fold the offset into the base register */
+	movreg(SRN, b, e->f);
+	fprintf(e->f, "\taddi r%d, #%d\n", SRN, o);
+	*poff = 0;
+	return SRN;
+}
+
+static char *
+aluname(int op)
+{
+	switch (op) {
+	case Oadd: return "add";
+	case Osub: return "sub";
+	case Oand: return "and";
+	case Oor:  return "or";
+	case Oxor: return "xor";
+	}
+	die("artisa: not an ALU operation");
+	return 0;
+}
+
+static char *
+ldname(int op, int k)
+{
+	switch (op) {
+	case Oloadsb: return "rmbs";
+	case Oloadub: return "rmb";
+	case Oloadsh: return "rmhs";
+	case Oloaduh: return "rmh";
+	case Oloadsw: return "rmws";
+	case Oloaduw: return "rmw";
+	case Oload:   return k == Kw ? "rmws" : "rmd";
+	}
+	die("artisa: not a load");
+	return 0;
+}
+
+static void
+emitins(Ins *i, E *e)
+{
+	FILE *f = e->f;
+	int to, a0, a1, b, o, k;
+	Con *c;
+
+	k = i->cls;
+	if (KBASE(k) == 1)
+		die("artisa: floating point %s", optab[i->op].name);
+	to = ARN(i->to.val);
+	a0 = ARN(i->arg[0].val);
+	a1 = ARN(i->arg[1].val);
+
+	switch (i->op) {
+	default:
+		die("artisa: cannot emit %s(%c)", optab[i->op].name, "wlsd"[k]);
+
+	case Onop:
+		return;
+
+	case Oadd:
+	case Oand:
+	case Oor:
+	case Oxor:
+	case Osub: {
+		int commutes = i->op != Osub;
+
+		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		if (to == a1 && to != a0 && commutes) {
+			/* add/and/or/xor can take the operands the other way
+			 * round, which needs no extra instruction */
+			int t = a0;
+			a0 = a1;
+			a1 = t;
+		}
+		if (!commutes && to == a1 && to != a0) {
+			fprintf(f, "\tmov r%d, r%d\n", SRN, a1);
+			movreg(to, a0, f);
+			a1 = SRN;
+		} else
+			movreg(to, a0, f);
+		fprintf(f, "\t%s r%d, r%d\n", aluname(i->op), to, a1);
+		if (k == Kw && (i->op == Oadd || i->op == Osub))
+			fprintf(f, "\tsxtw r%d\n", to);
+		return;
+	}
+
+	case Omul:
+		/* rd is the multiplicand and rs2 receives the high half, so the
+		 * scratch takes the half this backend does not want -- and also
+		 * the factor when it sits in the destination register */
+		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		a1 = stage2(to, a0, a1, f);
+		fprintf(f, "\tmul r%d, r%d, r%d\n", to, a1, SRN);
+		if (k == Kw)
+			fprintf(f, "\tsxtw r%d\n", to);
+		return;
+
+	case Odiv:
+		/* rs1 is read and rs2 written, so the scratch can stand in for
+		 * either without disturbing anything else */
+		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		a1 = stage2(to, a0, a1, f);
+		fprintf(f, "\tdivs r%d, r%d, r%d\n", to, a1, SRN);
+		/* the one case where the i64 quotient leaves the 32-bit range:
+		 * INT32_MIN / -1, undefined in C but defined by the IL's
+		 * truncation, and it must not break the sign extension */
+		if (k == Kw)
+			fprintf(f, "\tsxtw r%d\n", to);
+		return;
+
+	case Orem:
+		/* rs2 written last, so naming the destination twice leaves the
+		 * remainder in it instead of the quotient */
+		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		a1 = stage2(to, a0, a1, f);
+		fprintf(f, "\tdivs r%d, r%d, r%d\n", to, a1, to);
+		return;
+
+	case Oudiv:
+	case Ourem:
+		/* unsigned division reads the operands as u64, so a w operand
+		 * has to be zero-extended out of its sign-extended form first */
+		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		/* the divisor is staged first: the dividend copy into the
+		 * destination may overwrite it */
+		if (k == Kw) {
+			fprintf(f, "\tmov r%d, r%d\n\tuxtw r%d\n", SRN, a1, SRN);
+			movreg(to, a0, f);
+			fprintf(f, "\tuxtw r%d\n", to);
+		} else {
+			fprintf(f, "\tmov r%d, r%d\n", SRN, a1);
+			movreg(to, a0, f);
+		}
+		if (i->op == Oudiv)
+			fprintf(f, "\tdiv r%d, r%d, r%d\n", to, SRN, SRN);
+		else
+			fprintf(f, "\tdiv r%d, r%d, r%d\n", to, SRN, to);
+		if (k == Kw)
+			fprintf(f, "\tsxtw r%d\n", to);
+		return;
+
+	case Oshl:
+	case Oshr:
+	case Osar:
+		/* a count above 63 traps, and QBE says the amount is taken
+		 * modulo the width of the type: mask it (31 for w, 63 for l) */
+		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		fprintf(f, "\tmov r%d, r%d\n", SRN, a1);
+		fprintf(f, "\tandi r%d, #%d\n", SRN, k == Kw ? 31 : 63);
+		movreg(to, a0, f);
+		/* a logical right shift of a w value must not pull in the
+		 * sign bits that the 64-bit register repeats above bit 31, so
+		 * the operand is zero-extended first and re-signed afterwards */
+		if (k == Kw && i->op == Oshr)
+			fprintf(f, "\tuxtw r%d\n", to);
+		fprintf(f, "\t%s r%d, r%d\n",
+			i->op == Oshl ? "shl" : i->op == Oshr ? "shr" : "shrs",
+			to, SRN);
+		/* shrs keeps the sign bit, so it preserves sign extension */
+		if (k == Kw && i->op != Osar)
+			fprintf(f, "\tsxtw r%d\n", to);
+		return;
+
+	case Oreqz:
+	case Ornez:
+		/* to = (x == 0): x and -x always have the top bit set together
+		 * unless x is 0, so (x | -x) >> 63 is "nonzero" */
+		assert(isreg(i->arg[0]));
+		b = (a0 == to) ? SRN : to;
+		if (b == SRN)
+			fprintf(f, "\tmov r%d, r%d\n", SRN, a0);
+		fprintf(f,
+			"\tzero r%d\n"
+			"\tsub r%d, r%d\n"
+			"\tor r%d, r%d\n"
+			"\tshrsi r%d, #63\n",
+			to, to, b, to, b, to);
+		if (i->op == Oreqz)
+			fprintf(f, "\txori r%d, #1\n", to);
+		return;
+
+	case Ocsltl:
+	case Ocultl:
+		/* cmp/cmps write -1/0/+1 into a third register: keep the sign
+		 * and then make it 0/1 */
+		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		fprintf(f, "\t%s r%d, r%d, r%d\n",
+			i->op == Ocsltl ? "cmps" : "cmp", to, a0, a1);
+		fprintf(f, "\tshrsi r%d, #63\n", to);
+		fprintf(f, "\tandi r%d, #1\n", to);
+		return;
+
+	case Oextsw:
+		assert(isreg(i->arg[0]));
+		movreg(to, a0, f);
+		fprintf(f, "\tsxtw r%d\n", to);
+		return;
+
+	case Oextuw:
+		assert(isreg(i->arg[0]));
+		movreg(to, a0, f);
+		fprintf(f, "\tuxtw r%d\n", to);
+		return;
+
+	case Oextsb:
+	case Oextub:
+	case Oextsh:
+	case Oextuh:
+		assert(isreg(i->arg[0]));
+		movreg(to, a0, f);
+		fprintf(f, "\tshli r%d, #%d\n", to, i->op <= Oextub ? 56 : 48);
+		fprintf(f, "\t%s r%d, #%d\n",
+			i->op == Oextsb || i->op == Oextsh ? "shrsi" : "shri",
+			to, i->op <= Oextub ? 56 : 48);
+		return;
+
+	case Oload:
+	case Oloadsb:
+	case Oloadub:
+	case Oloadsh:
+	case Oloaduh:
+	case Oloadsw:
+	case Oloaduw:
+		b = memop(i->arg[0], e, &o);
+		fprintf(f, "\t%s r%d, ", ldname(i->op, k), to);
+		prmem(b, o, f);
+		fputc('\n', f);
+		if (i->op == Oloaduw && k == Kw)
+			fprintf(f, "\tsxtw r%d\n", to);
+		return;
+
+	case Ostoreb:
+	case Ostoreh:
+	case Ostorew:
+	case Ostorel:
+		assert(isreg(i->arg[0]));
+		b = memop(i->arg[1], e, &o);
+		fprintf(f, "\t%s r%d, ",
+			i->op == Ostoreb ? "wmb" :
+			i->op == Ostoreh ? "wmh" :
+			i->op == Ostorew ? "wmw" : "wmd", a0);
+		prmem(b, o, f);
+		fputc('\n', f);
+		return;
+
+	case Ocopy:
+		if (req(i->to, i->arg[0]) || req(i->to, R) || req(i->arg[0], R))
+			return;
+		switch (rtype(i->to)) {
+		case RSlot:
+			/* a store into the frame */
+			switch (rtype(i->arg[0])) {
+			case RCon:
+				ldcon(&e->fn->con[i->arg[0].val], k, SRN, e);
+				a0 = SRN;
+				break;
+			case RSlot:
+				b = memop(i->arg[0], e, &o);
+				fprintf(f, "\t%s r%d, ", ldname(Oload, k), SRN);
+				prmem(b, o, f);
+				fputc('\n', f);
+				a0 = SRN;
+				break;
+			case RTmp:
+				break;
+			default:
+				die("artisa: unsupported copy source");
+			}
+			b = memop(i->to, e, &o);
+			fprintf(f, "\t%s r%d, ", k == Kw ? "wmw" : "wmd", a0);
+			prmem(b, o, f);
+			fputc('\n', f);
+			return;
+		case RTmp:
+			switch (rtype(i->arg[0])) {
+			case RCon:
+				ldcon(&e->fn->con[i->arg[0].val], k, to, e);
+				return;
+			case RSlot:
+			case RMem:
+				b = memop(i->arg[0], e, &o);
+				fprintf(f, "\t%s r%d, ", ldname(Oload, k), to);
+				prmem(b, o, f);
+				fputc('\n', f);
+				return;
+			case RTmp:
+				movreg(to, a0, f);
+				return;
+			default:
+				die("artisa: unsupported copy source");
+			}
+		default:
+			die("artisa: unsupported copy destination");
+		}
+
+	case Oaddr:
+		switch (rtype(i->arg[0])) {
+		case RCon:
+			c = &e->fn->con[i->arg[0].val];
+			assert(c->type == CAddr);
+			emitaddr(c, to, f);
+			return;
+		case RSlot:
+		case RMem:
+			b = memop(i->arg[0], e, &o);
+			movreg(to, b, f);
+			if (o)
+				fprintf(f, "\taddi r%d, #%d\n", to, o);
+			return;
+		default:
+			die("artisa: unsupported address operand");
+		}
+
+	case Ocall:
+		switch (rtype(i->arg[0])) {
+		case RCon:
+			c = &e->fn->con[i->arg[0].val];
+			if (c->type != CAddr || c->bits.i)
+				die("artisa: invalid call target");
+			fprintf(f, "\tjlw %s\n", str(c->sym.id));
+			return;
+		case RTmp:
+			fprintf(f, "\tjlr r%d\n", a0);
+			return;
+		default:
+			die("artisa: invalid call target");
+		}
+
+	case Oswap:
+		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		fprintf(f,
+			"\tmov r%d, r%d\n"
+			"\tmov r%d, r%d\n"
+			"\tmov r%d, r%d\n",
+			SRN, a0, a0, a1, a1, SRN);
+		return;
+
+	case Osalloc:
+		die("artisa: dynamic stack allocation is not supported");
+	}
 }
 
 void
 artisa_emitfn(Fn *fn, FILE *f)
 {
+	static int id0;
+	static int header;
+	E e;
+	Blk *b;
+	Ins *i;
+	int *pr, ncs, off, lbl, mbase, moff;
+
+	if (fn->dynalloc)
+		die("artisa: dynamic stack allocation is not supported (%s)",
+			fn->name);
+	if (!header) {
+		fputs("#include \"artisa.ruleset.asm\"\n\n", f);
+		header = 1;
+	}
+
+	e.f = f;
+	e.fn = fn;
+	ncs = 0;
+	for (pr=artisa_csave; *pr>=0; pr++)
+		if (fn->reg & BIT(*pr))
+			ncs++;
+	e.slotbase = 8*ncs;
+	e.fsz = e.slotbase + 8*fn->slot;
+	if (e.fsz > 262143)
+		die("artisa: frame of %s is too large (%d bytes)",
+			fn->name, e.fsz);
+
+	fprintf(f, "%s:\n", fn->name);
+	fputs("\twlr [r31, #-8]!\n", f);
+	if (e.fsz)
+		fprintf(f, "\taddi r31, #-%d\n", e.fsz);
+	for (pr=artisa_csave, off=0; *pr>=0; pr++)
+		if (fn->reg & BIT(*pr)) {
+			fprintf(f, "\twmd r%d, [r31, #%d]\n", ARN(*pr), off);
+			off += 8;
+		}
+
+	for (lbl=0, b=fn->start; b; b=b->link) {
+		if (lbl || b->npred > 1)
+			fprintf(f, "%sbb%d:\n", T.asloc, id0+b->id);
+		for (i=b->ins; i!=&b->ins[b->nins]; i++)
+			emitins(i, &e);
+		lbl = 1;
+		switch (b->jmp.type) {
+		case Jhlt:
+			fputs("\thlt\n", f);
+			break;
+		case Jret0:
+			for (pr=artisa_csave, off=0; *pr>=0; pr++)
+				if (fn->reg & BIT(*pr)) {
+					fprintf(f, "\trmd r%d, [r31, #%d]\n",
+						ARN(*pr), off);
+					off += 8;
+				}
+			if (e.fsz)
+				fprintf(f, "\taddi r31, #%d\n", e.fsz);
+			fputs("\trlr [r31], #8\n\trtl\n", f);
+			break;
+		case Jjmp:
+			if (b->s1 != b->link)
+				fprintf(f, "\tjmp %sbb%d\n",
+					T.asloc, id0+b->s1->id);
+			else
+				lbl = 0;
+			break;
+		case Jjnz:
+			if (rtype(b->jmp.arg) == RSlot) {
+				/* spilled: the offset may be past the 12-bit window */
+				mbase = memop(b->jmp.arg, &e, &moff);
+				fprintf(f, "\trmd r%d, ", SRN);
+				prmem(mbase, moff, f);
+				fputc('\n', f);
+				b->jmp.arg = TMP(RSCR);
+			}
+			assert(isreg(b->jmp.arg));
+			if (b->s2 == b->link) {
+				fprintf(f, "\tjnz r%d, %sbb%d\n",
+					ARN(b->jmp.arg.val), T.asloc, id0+b->s1->id);
+				lbl = 0;
+				break;
+			}
+			if (b->s1 == b->link)
+				fprintf(f, "\tjez r%d, %sbb%d\n",
+					ARN(b->jmp.arg.val), T.asloc, id0+b->s2->id);
+			else {
+				fprintf(f, "\tjnz r%d, %sbb%d\n",
+					ARN(b->jmp.arg.val), T.asloc, id0+b->s1->id);
+				fprintf(f, "\tjmp %sbb%d\n",
+					T.asloc, id0+b->s2->id);
+			}
+			break;
+		default:
+			die("artisa: unhandled jump %d", b->jmp.type);
+		}
+	}
+	id0 += fn->nblk;
+}
+
+/* QBE calls emitfin unconditionally at the end of a translation unit. ArtISA
+ * images are not ELF: they are customasm text assembled by `artvm asm`, which
+ * places labels and packs the container itself, so there is no section or
+ * symbol table to close here.
+ */
+void
+artisa_emitfin(FILE *f)
+{
 	(void)f;
-	die("artisa: function emission not implemented yet (%s)", fn->name);
 }

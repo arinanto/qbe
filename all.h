@@ -62,6 +62,7 @@ struct Target {
 	void (*emitfin)(FILE *);
 	char asloc[4];
 	char assym[4];
+	char ascmt[2][4]; /* comment delimiters, when the assembler has them */
 	uint cansel:1;
 };
 

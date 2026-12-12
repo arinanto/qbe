@@ -1,6 +1,7 @@
 #include "all.h"
 #include "config.h"
 #include <ctype.h>
+#include <stdarg.h>
 #include <getopt.h>
 
 Target T;
@@ -40,6 +41,33 @@ static Target *tlist[] = {
 static FILE *outf;
 static int dbg;
 
+/* A separator for people reading the output. The default is a GAS comment;
+ * a target whose assembler spells comments differently (ArtISA's customasm
+ * uses `;`) sets T.ascmt and gets that instead.
+ */
+static void
+emitcom(char *fmt, ...)
+{
+	va_list ap;
+
+	if (T.ascmt[0][0]) {
+		fprintf(outf, "%s ", T.ascmt[0]);
+		va_start(ap, fmt);
+		vfprintf(outf, fmt, ap);
+		va_end(ap);
+		if (T.ascmt[1][0])
+			fprintf(outf, " %s", T.ascmt[1]);
+		fputc('\n', outf);
+		fputc('\n', outf);
+	} else {
+		fputs("/* ", outf);
+		va_start(ap, fmt);
+		vfprintf(outf, fmt, ap);
+		va_end(ap);
+		fputs(" */\n\n", outf);
+	}
+}
+
 static void
 data(Dat *d)
 {
@@ -47,7 +75,7 @@ data(Dat *d)
 		return;
 	emitdat(d, outf);
 	if (d->type == DEnd) {
-		fputs("/* end data */\n\n", outf);
+		emitcom("end data");
 		freeall();
 	}
 }
@@ -117,7 +145,7 @@ func(Fn *fn)
 			fn->rpo[n]->link = fn->rpo[n+1];
 	if (!dbg) {
 		T.emitfn(fn, outf);
-		fprintf(outf, "/* end function %s */\n\n", fn->name);
+		emitcom("end function %s", fn->name);
 	} else
 		fprintf(stderr, "\n");
 	freeall();
