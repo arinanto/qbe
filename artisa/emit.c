@@ -63,7 +63,7 @@ struct E {
  * The mapping is not injective: `_Lstring_1` and `.Lstring.1` both land on
  * `_Lstring_1`. Two symbols that collide are a duplicate label, which customasm
  * rejects, so the failure is loud rather than a silent aliasing. Namespacing
- * the per-translation-unit `.L` labels is the real fix (QBE_HANDOFF.md 4). */
+ * the per-translation-unit `.L` labels is the real fix (FUTURE.md 4). */
 static char *
 symname(char *s, char *buf, size_t n)
 {
