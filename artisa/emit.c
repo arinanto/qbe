@@ -34,6 +34,13 @@
 #define ARN(r) ((r) - T.gpr0)
 #define SRN ARN(RSCR) /* the scratch, as an ArtISA register number */
 #define SPN ARN(R31)  /* the stack pointer, ditto */
+#define DBN ARN(R29)  /* the data base, ditto */
+
+/* Writable data marker, appended by cproc to the symbol name (see VALUE_RAM
+ * there). A reference is emitted before the datum's section is known -- the
+ * frontend writes `function f() { load $g }` before `data $g` -- so the name
+ * is the only thing available at that point that says where `g` lives. */
+#define RAMSUF ".ram"
 
 typedef struct E E;
 
@@ -73,6 +80,17 @@ symname(char *s, char *buf, size_t n)
 	return buf;
 }
 
+/* Is this a writable datum? The marker is appended by cproc; see RAMSUF. */
+static int
+isram(char *s)
+{
+	size_t n, m;
+
+	n = strlen(s);
+	m = strlen(RAMSUF);
+	return n >= m && strcmp(s + n - m, RAMSUF) == 0;
+}
+
 static void
 emitaddr(Con *c, int rd, FILE *f)
 {
@@ -80,9 +98,23 @@ emitaddr(Con *c, int rd, FILE *f)
 	int64_t off;
 
 	assert(c->type == CAddr);
-	s = symname(str(c->sym.id), nm, sizeof nm);
+	s = str(c->sym.id);
 	off = c->bits.i;
 	assert(off >= 0);
+	/* writable data is addressed from the r29 base, so the offset is the
+	 * datum's distance from the start of the RAM blob -- a delta between two
+	 * ROM labels, which the assembler computes. */
+	if (isram(s)) {
+		s = symname(s, nm, sizeof nm);
+		fprintf(f, "\tmov r%d, r%d\n", rd, DBN);
+		if (off)
+			fprintf(f, "\taddi r%d, #(%s%+"PRId64" - __data_start)\n",
+				rd, s, off);
+		else
+			fprintf(f, "\taddi r%d, #(%s - __data_start)\n", rd, s);
+		return;
+	}
+	s = symname(s, nm, sizeof nm);
 	if (off)
 		snprintf(buf, sizeof buf, "%s%+"PRId64, s, off);
 	else
@@ -113,10 +145,36 @@ emitaddr(Con *c, int rd, FILE *f)
  * `.byte`/`.quad`, big-endian directives that need `$le`, and `#align` counted
  * in bits rather than bytes.
  *
- * Everything is emitted into ROM for now. Mutable data needs the `r29` data
- * area instead (FEASIBILITY.md 5.1) and is the next unit of work; until the
- * frontend marks it, nothing here can tell a mutable global from a const
- * table, so a store to one of these labels traps BusFault at run time. */
+ * Placement follows the section the frontend asked for: `.rodata` (and no
+ * section at all, which is what hand-written IL gets) is emitted in place, in
+ * ROM; `.data` is writable and goes to the `r29` data area, so it is buffered
+ * and emitted as one contiguous blob at the end of the file (emitfin).
+ *
+ * Contiguity is what makes the offsets work: a datum's r29 offset is its
+ * distance from the blob's start, so a `.rodata` block interleaved in IL order
+ * would sit inside that distance and shift every writable datum after it. */
+static FILE *ramf;
+static int inram;
+
+/* qbe keeps a string token's quotes, so `lnk->sec` is `".data"` with them */
+static int
+seceq(char *sec, char *name)
+{
+	size_t n;
+
+	if (sec[0] != '"')
+		return 0;
+	n = strlen(name);
+	return strncmp(sec + 1, name, n) == 0 && sec[n + 1] == '"'
+		&& sec[n + 2] == 0;
+}
+
+static int
+isramsec(Lnk *l)
+{
+	return l->sec && seceq(l->sec, ".data");
+}
+
 void
 artisa_emitdat(Dat *d, FILE *f)
 {
@@ -126,6 +184,14 @@ artisa_emitdat(Dat *d, FILE *f)
 	int64_t n, v, mask;
 	char nm[256];
 	int k, i;
+	FILE *out;
+
+	if (d->type == DStart) {
+		inram = isramsec(d->lnk);
+		if (inram && !ramf && !(ramf = tmpfile()))
+			die("artisa: cannot create the data buffer");
+	}
+	out = inram ? ramf : f;
 
 	switch (d->type) {
 	case DStart:
@@ -134,37 +200,49 @@ artisa_emitdat(Dat *d, FILE *f)
 			die("artisa: common data is not supported");
 		if (d->lnk->thread)
 			die("artisa: thread-local data is not supported");
-		if (d->lnk->sec)
-			die("artisa: data sections are not separated yet");
+		if (d->lnk->sec && !inram && !seceq(d->lnk->sec, ".rodata"))
+			die("artisa: unsupported section %s", d->lnk->sec);
 		if (d->lnk->align > 1)
-			fprintf(f, "#align %d\n", d->lnk->align * 8);
-		fprintf(f, "%s:\n", symname(d->name, nm, sizeof nm));
+			fprintf(out, "#align %d\n", d->lnk->align * 8);
+		fprintf(out, "%s:\n", symname(d->name, nm, sizeof nm));
 		break;
 	case DEnd:
+		inram = 0;
 		break;
 	case DZ:
 		/* no fill directive, so zero bytes in runs */
 		for (n = d->u.num; n > 0; n -= k) {
 			k = n > 32 ? 32 : n;
-			fputs("\t#d8 0", f);
+			fputs("\t#d8 0", out);
 			for (i = 1; i < k; i++)
-				fputs(", 0", f);
-			fputc('\n', f);
+				fputs(", 0", out);
+			fputc('\n', out);
 		}
 		break;
 	default:
 		if (d->isstr) {
 			if (d->type != DB)
 				err("strings only supported for 'b' currently");
-			fprintf(f, "\t#d %s\n", d->u.str);
+			fprintf(out, "\t#d %s\n", d->u.str);
 			break;
 		}
 		/* the width suffix is what lets $le resolve towards a fixed size */
 		k = 8 << (d->type - DB);
 		if (d->isref)
-			fprintf(f, "\t%s $le((%s%+"PRId64")`%d)\n", dir[d->type],
-				symname(d->u.ref.name, nm, sizeof nm),
-				d->u.ref.off, k);
+			/* A pointer to writable data is the r29 base plus the
+			 * datum's distance from the blob start. Both halves are
+			 * constants of the image (crt0 sets r29 to a fixed
+			 * address), so this needs no start-up relocation. */
+			if (isram(d->u.ref.name))
+				fprintf(out, "\t%s $le((0x0100000000010000 + (%s%+"PRId64" - __data_start))`%d)\n",
+					dir[d->type],
+					symname(d->u.ref.name, nm, sizeof nm),
+					d->u.ref.off, k);
+			else
+				fprintf(out, "\t%s $le((%s%+"PRId64")`%d)\n",
+					dir[d->type],
+					symname(d->u.ref.name, nm, sizeof nm),
+					d->u.ref.off, k);
 		else {
 			v = d->u.num;
 			/* truncate to the datum's width and keep it signed, so that
@@ -175,7 +253,8 @@ artisa_emitdat(Dat *d, FILE *f)
 				if (v >> (k - 1) & 1)
 					v -= mask + 1;
 			}
-			fprintf(f, "\t%s $le(%"PRId64"`%d)\n", dir[d->type], v, k);
+			fprintf(out, "\t%s $le(%"PRId64"`%d)\n",
+				dir[d->type], v, k);
 		}
 		break;
 	}
@@ -835,5 +914,21 @@ artisa_emitfn(Fn *fn, FILE *f)
 void
 artisa_emitfin(FILE *f)
 {
-	(void)f;
+	int c;
+
+	if (ramf) {
+		fflush(ramf);
+		if (fseek(ramf, 0, SEEK_SET) != 0)
+			die("artisa: cannot rewind the data buffer");
+	}
+	/* Both labels always exist, so crt0 can refer to them even when there is
+	 * nothing to copy; the blob is 8-byte padded so the copy can be in words. */
+	fputs("#align 64\n__data_start:\n", f);
+	if (ramf)
+		while ((c = getc(ramf)) != EOF)
+			putc(c, f);
+	fputs("#align 64\n__data_end:\n", f);
+	/* r29-relative addressing adds the offset with a 19-bit immediate */
+	fputs("; the r29 offset of a writable datum is a 19-bit immediate\n", f);
+	fputs("#assert (__data_end - __data_start) < 262144\n", f);
 }
