@@ -45,6 +45,7 @@ Target T_artisa = {
 	.abi1 = artisa_abi,
 	.isel = artisa_isel,
 	.emitfn = artisa_emitfn,
+	.emitdat = artisa_emitdat,
 	.emitfin = artisa_emitfin,
 	.asloc = ".L",
 	.assym = "",

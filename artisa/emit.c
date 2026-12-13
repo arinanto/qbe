@@ -37,6 +37,8 @@
 
 typedef struct E E;
 
+static void emitheader(FILE *f);
+
 struct E {
 	FILE *f;
 	Fn *fn;
@@ -44,20 +46,139 @@ struct E {
 	int fsz;      /* total frame size */
 };
 
+/* QBE symbol names are C identifiers plus dots (`.Lstring.1`, `.Lbb2`), but
+ * customasm reads a leading dot as a *nested* label: it needs a parent symbol
+ * and allows only one dot, so `.Lstring.1` is two syntax errors. Map `.` to
+ * `_`, which is the only rewrite, so every plain C identifier -- including the
+ * hand-written runtime's `print_int`, `putchar`, `__start` -- comes through
+ * unchanged.
+ *
+ * The mapping is not injective: `_Lstring_1` and `.Lstring.1` both land on
+ * `_Lstring_1`. Two symbols that collide are a duplicate label, which customasm
+ * rejects, so the failure is loud rather than a silent aliasing. Namespacing
+ * the per-translation-unit `.L` labels is the real fix (QBE_HANDOFF.md 4). */
+static char *
+symname(char *s, char *buf, size_t n)
+{
+	size_t i;
+
+	if (s[0] == '"')
+		die("artisa: quoted symbol names are not supported: %s", s);
+	for (i=0; s[i]; i++) {
+		if (i + 1 >= n)
+			die("artisa: symbol name too long: %s", s);
+		buf[i] = s[i] == '.' ? '_' : s[i];
+	}
+	buf[i] = 0;
+	return buf;
+}
+
 static void
 emitaddr(Con *c, int rd, FILE *f)
 {
-	char *s;
+	char nm[256], buf[512], *s;
+	int64_t off;
 
 	assert(c->type == CAddr);
-	s = str(c->sym.id);
-	assert(s[0] != '"');
-	/* position independent and one word: labels are ROM offsets, and the
-	 * reference itself is what has to stay inside the 19-bit window */
-	fprintf(f, "\tlpc r%d, #(%s", rd, s);
-	if (c->bits.i)
-		fprintf(f, "%+"PRId64, (int64_t)c->bits.i);
-	fputs(" - $)\n", f);
+	s = symname(str(c->sym.id), nm, sizeof nm);
+	off = c->bits.i;
+	assert(off >= 0);
+	if (off)
+		snprintf(buf, sizeof buf, "%s%+"PRId64, s, off);
+	else
+		snprintf(buf, sizeof buf, "%s", s);
+	/* Absolute, three words. A label is a ROM offset and the image is loaded
+	 * at ROM offset 0, so an address needs no base register and no
+	 * PC-relative window: `ldi` takes the offset above the low byte, `shli`
+	 * puts it back and `addi` supplies the low byte. That reaches all 64 MiB
+	 * of ROM, because (64 MiB >> 8) = 262,143 is exactly the positive limit
+	 * of the 19-bit immediate.
+	 *
+	 * The `addi` is not optional: the emitter knows the constant offset but
+	 * not where the symbol lands, so the low byte is unknown until assembly.
+	 *
+	 * `lpc` would be one word, but its window is a *signed* delta and the
+	 * ruleset masks the immediate instead of checking it: a delta between
+	 * 256 KiB and 512 KiB assembles and decodes as a negative, i.e. a wrong
+	 * address with no diagnostic. The emitter cannot choose per reference
+	 * (it does not know the layout), so the always-correct form wins over the
+	 * usually-correct one. It also removes the old 256 KiB limit on the image
+	 * itself, which `ldi #label` used to impose. */
+	fprintf(f, "\tldi r%d, #((%s) >> 8)\n", rd, buf);
+	fprintf(f, "\tshli r%d, #8\n", rd);
+	fprintf(f, "\taddi r%d, #((%s) & 0xff)\n", rd, buf);
+}
+
+/* Data emission for `artvm asm`, which is not GAS: `#d8`/`#d64` instead of
+ * `.byte`/`.quad`, big-endian directives that need `$le`, and `#align` counted
+ * in bits rather than bytes.
+ *
+ * Everything is emitted into ROM for now. Mutable data needs the `r29` data
+ * area instead (FEASIBILITY.md 5.1) and is the next unit of work; until the
+ * frontend marks it, nothing here can tell a mutable global from a const
+ * table, so a store to one of these labels traps BusFault at run time. */
+void
+artisa_emitdat(Dat *d, FILE *f)
+{
+	static char *dir[] = {
+		[DB] = "#d8", [DH] = "#d16", [DW] = "#d32", [DL] = "#d64",
+	};
+	int64_t n, v, mask;
+	char nm[256];
+	int k, i;
+
+	switch (d->type) {
+	case DStart:
+		emitheader(f);
+		if (d->lnk->common)
+			die("artisa: common data is not supported");
+		if (d->lnk->thread)
+			die("artisa: thread-local data is not supported");
+		if (d->lnk->sec)
+			die("artisa: data sections are not separated yet");
+		if (d->lnk->align > 1)
+			fprintf(f, "#align %d\n", d->lnk->align * 8);
+		fprintf(f, "%s:\n", symname(d->name, nm, sizeof nm));
+		break;
+	case DEnd:
+		break;
+	case DZ:
+		/* no fill directive, so zero bytes in runs */
+		for (n = d->u.num; n > 0; n -= k) {
+			k = n > 32 ? 32 : n;
+			fputs("\t#d8 0", f);
+			for (i = 1; i < k; i++)
+				fputs(", 0", f);
+			fputc('\n', f);
+		}
+		break;
+	default:
+		if (d->isstr) {
+			if (d->type != DB)
+				err("strings only supported for 'b' currently");
+			fprintf(f, "\t#d %s\n", d->u.str);
+			break;
+		}
+		/* the width suffix is what lets $le resolve towards a fixed size */
+		k = 8 << (d->type - DB);
+		if (d->isref)
+			fprintf(f, "\t%s $le((%s%+"PRId64")`%d)\n", dir[d->type],
+				symname(d->u.ref.name, nm, sizeof nm),
+				d->u.ref.off, k);
+		else {
+			v = d->u.num;
+			/* truncate to the datum's width and keep it signed, so that
+			 * -1 comes out as -1 rather than 18446744073709551615 */
+			if (k < 64) {
+				mask = ((int64_t)1 << k) - 1;
+				v &= mask;
+				if (v >> (k - 1) & 1)
+					v -= mask + 1;
+			}
+			fprintf(f, "\t%s $le(%"PRId64"`%d)\n", dir[d->type], v, k);
+		}
+		break;
+	}
 }
 
 static int
@@ -286,6 +407,7 @@ static void
 emitins(Ins *i, E *e)
 {
 	FILE *f = e->f;
+	char nm[256];
 	int to, a0, a1, b, o, k;
 	Con *c;
 
@@ -563,7 +685,8 @@ emitins(Ins *i, E *e)
 			c = &e->fn->con[i->arg[0].val];
 			if (c->type != CAddr || c->bits.i)
 				die("artisa: invalid call target");
-			fprintf(f, "\tjlw %s\n", str(c->sym.id));
+			fprintf(f, "\tjlw %s\n",
+				symname(str(c->sym.id), nm, sizeof nm));
 			return;
 		case RTmp:
 			fprintf(f, "\tjlr r%d\n", a0);
@@ -586,23 +709,34 @@ emitins(Ins *i, E *e)
 	}
 }
 
+/* The ruleset include goes above everything, and a data block can be the first
+ * thing in the file, so both emitters call this rather than each printing its
+ * own. */
+static void
+emitheader(FILE *f)
+{
+	static int done;
+
+	if (done)
+		return;
+	fputs("#include \"artisa.ruleset.asm\"\n\n", f);
+	done = 1;
+}
+
 void
 artisa_emitfn(Fn *fn, FILE *f)
 {
 	static int id0;
-	static int header;
 	E e;
 	Blk *b;
 	Ins *i;
+	char nm[256];
 	int *pr, ncs, off, lbl, mbase, moff;
 
 	if (fn->dynalloc)
 		die("artisa: dynamic stack allocation is not supported (%s)",
 			fn->name);
-	if (!header) {
-		fputs("#include \"artisa.ruleset.asm\"\n\n", f);
-		header = 1;
-	}
+	emitheader(f);
 
 	e.f = f;
 	e.fn = fn;
@@ -616,7 +750,13 @@ artisa_emitfn(Fn *fn, FILE *f)
 		die("artisa: frame of %s is too large (%d bytes)",
 			fn->name, e.fsz);
 
-	fprintf(f, "%s:\n", fn->name);
+	/* Instructions are 4-byte words and a fetch is a 4-byte read at PC, so a
+	 * function must start on a word boundary. Data can be emitted ahead of
+	 * the code (a `data` block before the first function) and leaves the
+	 * position arbitrary; without this, `jlw` to the function truncates a
+	 * misaligned target in integer division and lands mid-word. */
+	fputs("#align 32\n", f);
+	fprintf(f, "%s:\n", symname(fn->name, nm, sizeof nm));
 	fputs("\twlr [r31, #-8]!\n", f);
 	if (e.fsz)
 		fprintf(f, "\taddi r31, #-%d\n", e.fsz);

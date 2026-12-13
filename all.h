@@ -59,6 +59,7 @@ struct Target {
 	void (*abi1)(Fn *);
 	void (*isel)(Fn *);
 	void (*emitfn)(Fn *, FILE *);
+	void (*emitdat)(Dat *, FILE *); /* optional; share's emitdat otherwise */
 	void (*emitfin)(FILE *);
 	char asloc[4];
 	char assym[4];

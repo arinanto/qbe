@@ -51,4 +51,5 @@ void artisa_isel(Fn *);
 
 /* emit.c */
 void artisa_emitfn(Fn *, FILE *);
+void artisa_emitdat(Dat *, FILE *);
 void artisa_emitfin(FILE *);

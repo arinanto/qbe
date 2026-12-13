@@ -73,7 +73,10 @@ data(Dat *d)
 {
 	if (dbg)
 		return;
-	emitdat(d, outf);
+	if (T.emitdat)
+		T.emitdat(d, outf);
+	else
+		emitdat(d, outf);
 	if (d->type == DEnd) {
 		emitcom("end data");
 		freeall();
