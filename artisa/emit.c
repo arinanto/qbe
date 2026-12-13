@@ -611,9 +611,15 @@ emitins(Ins *i, E *e)
 	case Oreqz:
 	case Ornez:
 		/* to = (x == 0): x and -x always have the top bit set together
-		 * unless x is 0, so (x | -x) >> 63 is "nonzero" */
+		 * unless x is 0, so (x | -x) >> 63 is "nonzero".
+		 *
+		 * `to` is the destination, so the operand has to be in some other
+		 * register: a0 when the two differ, and SRN (copied) when they do
+		 * not. Using `to` itself as the operand here zeroed `to` first and
+		 * then computed `to - to`, which is always 0 -- i.e. every ``x == 0``
+		 * whose operand was not already in `to` came out true. */
 		assert(isreg(i->arg[0]));
-		b = (a0 == to) ? SRN : to;
+		b = (a0 == to) ? SRN : a0;
 		if (b == SRN)
 			fprintf(f, "\tmov r%d, r%d\n", SRN, a0);
 		fprintf(f,
@@ -624,6 +630,12 @@ emitins(Ins *i, E *e)
 			to, to, b, to, b, to);
 		if (i->op == Oreqz)
 			fprintf(f, "\txori r%d, #1\n", to);
+		/* shrsi leaves 0 or -1, and a caller is allowed to use the value
+		 * as a value (store it, add it, return it), not only to branch on
+		 * it -- so mask to 0/1 rather than leaving a truthy -1. Without
+		 * this, `x =w ceqw 3, 4` yields 0 but `ceqw 3, 3` yields 1 and
+		 * `cnew` of equal operands yields -2. */
+		fprintf(f, "\tandi r%d, #1\n", to);
 		return;
 
 	case Ocsltl:
