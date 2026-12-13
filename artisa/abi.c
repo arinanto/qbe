@@ -158,13 +158,16 @@ selcall(Ins *i0, Ins *i1)
 	argsclass(i0, i1, ca, &n);
 	if (!req(i1->arg[1], R))
 		die("artisa: struct return values are not supported");
-	cty = n << 4;
-	if (!req(i1->to, R)) {
-		if (i1->cls != Kw && i1->cls != Kl)
-			die("artisa: floating point call results are not supported");
-		cty |= 1;
-		emit(Ocopy, i1->cls, i1->to, TMP(R0), R);
-	}
+	if (i1->cls != Kw && i1->cls != Kl)
+		die("artisa: floating point call results are not supported");
+	cty = n << 4 | 1;
+	/* The copy is emitted even when the result is discarded (i1->to is
+	 * then R, and the emitter writes nothing): spill.c finds the window in
+	 * which a call's argument registers are live in the run of register
+	 * copies after the call (dopm(), keyed on `(i-1)->op == Ocall`), so a
+	 * call followed by no copy leaves r10-r15 unmarked -- "dead reg" in
+	 * spill.c:439. Every other target emits it unconditionally too. */
+	emit(Ocopy, i1->cls, i1->to, TMP(R0), R);
 	emit(Ocall, 0, R, i1->arg[0], CALL(cty));
 	for (i=i0, c=ca; i<i1; i++, c++)
 		emit(Ocopy, c->cls, TMP(c->reg), i->arg[0], R);
