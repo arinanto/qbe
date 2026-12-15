@@ -52,11 +52,15 @@ fixarg(Ref *r, int k, Ins *i, Fn *fn)
 	op = i ? i->op : Ocopy;
 	switch (rtype(r0)) {
 	case RCon:
+		if (k == Ks)
+			die("artisa: single-precision floating point is not supported");
 		/* a symbol stays a constant in an address position: the emitter
 		 * turns it into `lpc`, which is one word and position
 		 * independent. Everything else is loaded into a temporary. */
 		if (fn->con[r0.val].type == CAddr && memarg(r, op, i))
 			break;
+		if (KBASE(k) == 1 && fn->con[r0.val].type == CAddr)
+			die("artisa: floating point address constant");
 		r1 = newtmp("isel", k, fn);
 		emit(Ocopy, k, r1, r0, R);
 		break;
@@ -81,6 +85,8 @@ fixarg(Ref *r, int k, Ins *i, Fn *fn)
 			 * "erroneous") means the operand position does not
 			 * constrain the class: nothing to convert */
 			break;
+		if (k == Ks)
+			die("artisa: single-precision floating point is not supported");
 		if (k == Kw && fn->tmp[r0.val].cls == Kl) {
 			/* the value is only known 64-bit, but it is used as a
 			 * w: take its low half, sign-extended. */
@@ -164,6 +170,27 @@ selcmp(Ins i, int k, int op, Fn *fn)
 	fixarg(&icmp->arg[1], k, icmp, fn);
 }
 
+/* -x on a double is an exact sign-bit flip, which ArtISA has no float
+ * instruction for. Move the bits to a GP register, xor the sign bit there,
+ * and move them back; QBE's allocator supplies both integer temporaries.
+ */
+static void
+negd(Ins i, Fn *fn)
+{
+	Ins *ic, *ix;
+	Ref g0, g1;
+
+	g0 = newtmp("isel", Kl, fn);
+	g1 = newtmp("isel", Kl, fn);
+	emit(Ocast, Kd, i.to, g1, R);
+	emit(Oxor, Kl, g1, g0, getcon(INT64_MIN, fn));
+	ix = curi;
+	emit(Ocast, Kl, g0, i.arg[0], R);
+	ic = curi;
+	fixarg(&ix->arg[1], Kl, ix, fn);
+	fixarg(&ic->arg[0], Kd, ic, fn);
+}
+
 static void
 sel(Ins i, Fn *fn)
 {
@@ -177,7 +204,24 @@ sel(Ins i, Fn *fn)
 		return;
 	}
 	if (iscmp(i.op, &ck, &cc)) {
+		if (KBASE(ck) == 1) {
+			if (ck != Kd)
+				die("artisa: single-precision floating point is not supported");
+			/* keep the comparison op for emit.c, which has the
+			 * ISA's feq/flt/fle (IEEE, 0/1) to build it from */
+			emiti(i);
+			i0 = curi;
+			fixarg(&i0->arg[0], ck, i0, fn);
+			fixarg(&i0->arg[1], ck, i0, fn);
+			return;
+		}
 		selcmp(i, ck, cc, fn);
+		return;
+	}
+	if (i.op == Oneg && KBASE(i.cls) == 1) {
+		if (i.cls != Kd)
+			die("artisa: single-precision floating point is not supported");
+		negd(i, fn);
 		return;
 	}
 	if (i.op != Onop) {

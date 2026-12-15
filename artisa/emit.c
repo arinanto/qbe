@@ -22,17 +22,20 @@
  * us. Frame offsets past the memory operand's 12-bit window go through a
  * computed base in the scratch register.
  *
- * The scratch register is r28 (RSCR), the one register the allocator cannot
- * hand out. It is never live across a call and never holds a value the
- * register allocator knows about, so `mul`/`div` can use its second result.
+ * The scratch registers are r28 (RSCR) and f31 (FRSCRN), the two registers
+ * the allocator cannot hand out. They are never live across a call and never
+ * hold a value the register allocator knows about, so `mul`/`div` and the
+ * two-address float ops can use them as staging space.
  */
 
-/* A register reference is an enum value offset by gpr0: R0 is RXX+1, because
- * value 0 is reserved for "no reference". The number ArtISA calls the register
- * is the difference, so every print goes through ARN.
+/* A register reference is an enum value offset by the bank's base: R0 is
+ * RXX+1 for integers and F0 follows R31 for floats. The number ArtISA calls
+ * the register is the difference, so every print goes through ARN/FRN.
  */
 #define ARN(r) ((r) - T.gpr0)
-#define SRN ARN(RSCR) /* the scratch, as an ArtISA register number */
+#define FRN(r) ((r) - T.fpr0)
+#define SRN ARN(RSCR) /* the integer scratch, as an ArtISA register number */
+#define FRSCRN 31     /* f31: the float scratch, outside the enum */
 #define SPN ARN(R31)  /* the stack pointer, ditto */
 #define DBN ARN(R29)  /* the data base, ditto */
 
@@ -303,39 +306,78 @@ ldbits(uint64_t u, int rd, FILE *f)
 	}
 }
 
-/* rd = constant. Kw constants are the sign extension of their low 32 bits,
- * which is the representation the rest of the backend assumes.
+/* Bit pattern of a floating-point constant, independently of which union
+ * member QBE happened to write. */
+static uint64_t
+fbits(Con *c)
+{
+	uint64_t u;
+	double d;
+	float s;
+	uint32_t w;
+
+	if (c->flt == 2) {
+		d = c->bits.d;
+		memcpy(&u, &d, sizeof u);
+		return u;
+	}
+	if (c->flt == 1) {
+		s = c->bits.s;
+		memcpy(&w, &s, sizeof w);
+		return w;
+	}
+	return (uint64_t)c->bits.i;
+}
+
+/* rnum = constant. For integer classes rnum is an r-bank number and Kw
+ * constants are the sign extension of their low 32 bits, which is the
+ * representation the rest of the backend assumes. For Kd it is an f-bank
+ * number: the ISA has no float immediate, so the bits are built in the GP
+ * scratch and moved across with fmbrf (bit-transparent).
  */
 static void
-ldcon(Con *c, int k, int rd, E *e)
+ldcon(Con *c, int k, int rnum, E *e)
 {
 	int32_t w;
 	uint64_t u;
 	int64_t v;
 
+	if (KBASE(k) == 1) {
+		if (k != Kd)
+			die("artisa: single-precision floating point is not supported");
+		if (c->type != CBits)
+			die("artisa: floating point address constant");
+		u = fbits(c);
+		if (u == 0)
+			fprintf(e->f, "\tzero r%d\n", SRN);
+		else
+			ldbits(u, SRN, e->f);
+		fprintf(e->f, "\tfmbrf f%d, r%d\n", rnum, SRN);
+		return;
+	}
 	if (c->type == CAddr) {
-		emitaddr(c, rd, e->f);
+		emitaddr(c, rnum, e->f);
 		return;
 	}
 	assert(c->type == CBits);
 	if (k == Kw) {
 		w = (int32_t)c->bits.i;
 		if (w >= -262144 && w < 262144) {
-			fprintf(e->f, "\tldi r%d, #%"PRId32"\n", rd, w);
+			fprintf(e->f, "\tldi r%d, #%"PRId32"\n", rnum, w);
 			return;
 		}
 		/* build the 32-bit pattern zero-extended, then sign-extend */
-		ldbits((uint32_t)w, rd, e->f);
-		fprintf(e->f, "\tsxtw r%d\n", rd);
+		ldbits((uint32_t)w, rnum, e->f);
+		fprintf(e->f, "\tsxtw r%d\n", rnum);
 		return;
 	}
 	v = c->bits.i;
 	if (v >= -262144 && v < 262144) {
-		fprintf(e->f, "\tldi r%d, #%"PRId64"\n", rd, v);
+		fprintf(e->f, "\tldi r%d, #%"PRId64"\n", rnum, v);
 		return;
 	}
 	u = (uint64_t)v;
-	ldbits(u, rd, e->f);
+	ldbits(u, rnum, e->f);
 }
 
 static void
@@ -343,6 +385,13 @@ movreg(int to, int from, FILE *f)
 {
 	if (to != from)
 		fprintf(f, "\tmov r%d, r%d\n", to, from);
+}
+
+static void
+fmovreg(int to, int from, FILE *f)
+{
+	if (to != from)
+		fprintf(f, "\tfmov f%d, f%d\n", to, from);
 }
 
 /* Two-address setup for a non-commutative binary operation: the destination
@@ -360,6 +409,19 @@ stage2(int to, int a0, int a1, FILE *f)
 		return SRN;
 	}
 	movreg(to, a0, f);
+	return a1;
+}
+
+/* The same for the float bank, staging a dying second operand in f31. */
+static int
+stage2f(int to, int a0, int a1, FILE *f)
+{
+	if (to == a1 && to != a0) {
+		fprintf(f, "\tfmov f%d, f%d\n", FRSCRN, a1);
+		fmovreg(to, a0, f);
+		return FRSCRN;
+	}
+	fmovreg(to, a0, f);
 	return a1;
 }
 
@@ -476,7 +538,7 @@ ldname(int op, int k)
 	case Oloaduh: return "rmh";
 	case Oloadsw: return "rmws";
 	case Oloaduw: return "rmw";
-	case Oload:   return k == Kw ? "rmws" : "rmd";
+	case Oload:   return k == Kw ? "rmws" : k == Kd ? "rmf" : "rmd";
 	}
 	die("artisa: not a load");
 	return 0;
@@ -491,8 +553,9 @@ emitins(Ins *i, E *e)
 	Con *c;
 
 	k = i->cls;
-	if (KBASE(k) == 1)
-		die("artisa: floating point %s", optab[i->op].name);
+	if (k == Ks)
+		die("artisa: single-precision floating point is not supported (%s)",
+			optab[i->op].name);
 	to = ARN(i->to.val);
 	a0 = ARN(i->arg[0].val);
 	a1 = ARN(i->arg[1].val);
@@ -512,6 +575,19 @@ emitins(Ins *i, E *e)
 		int commutes = i->op != Osub;
 
 		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		if (KBASE(k) == 1) {
+			int t, x, y;
+
+			if (i->op != Oadd && i->op != Osub)
+				die("artisa: bitwise operation on a float");
+			t = FRN(i->to.val);
+			x = FRN(i->arg[0].val);
+			y = FRN(i->arg[1].val);
+			y = stage2f(t, x, y, f);
+			fprintf(f, "\t%s f%d, f%d\n",
+				i->op == Oadd ? "fadd" : "fsub", t, y);
+			return;
+		}
 		if (to == a1 && to != a0 && commutes) {
 			/* add/and/or/xor can take the operands the other way
 			 * round, which needs no extra instruction */
@@ -536,6 +612,16 @@ emitins(Ins *i, E *e)
 		 * scratch takes the half this backend does not want -- and also
 		 * the factor when it sits in the destination register */
 		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		if (KBASE(k) == 1) {
+			int t, x, y;
+
+			t = FRN(i->to.val);
+			x = FRN(i->arg[0].val);
+			y = FRN(i->arg[1].val);
+			y = stage2f(t, x, y, f);
+			fprintf(f, "\tfmul f%d, f%d\n", t, y);
+			return;
+		}
 		a1 = stage2(to, a0, a1, f);
 		fprintf(f, "\tmul r%d, r%d, r%d\n", to, a1, SRN);
 		if (k == Kw)
@@ -546,6 +632,16 @@ emitins(Ins *i, E *e)
 		/* rs1 is read and rs2 written, so the scratch can stand in for
 		 * either without disturbing anything else */
 		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		if (KBASE(k) == 1) {
+			int t, x, y;
+
+			t = FRN(i->to.val);
+			x = FRN(i->arg[0].val);
+			y = FRN(i->arg[1].val);
+			y = stage2f(t, x, y, f);
+			fprintf(f, "\tfdiv f%d, f%d\n", t, y);
+			return;
+		}
 		a1 = stage2(to, a0, a1, f);
 		fprintf(f, "\tdivs r%d, r%d, r%d\n", to, a1, SRN);
 		/* the one case where the i64 quotient leaves the 32-bit range:
@@ -558,6 +654,7 @@ emitins(Ins *i, E *e)
 	case Orem:
 		/* rs2 written last, so naming the destination twice leaves the
 		 * remainder in it instead of the quotient */
+		assert(KBASE(k) == 0);
 		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
 		a1 = stage2(to, a0, a1, f);
 		fprintf(f, "\tdivs r%d, r%d, r%d\n", to, a1, to);
@@ -567,6 +664,7 @@ emitins(Ins *i, E *e)
 	case Ourem:
 		/* unsigned division reads the operands as u64, so a w operand
 		 * has to be zero-extended out of its sign-extended form first */
+		assert(KBASE(k) == 0);
 		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
 		/* the divisor is staged first: the dividend copy into the
 		 * destination may overwrite it */
@@ -591,6 +689,7 @@ emitins(Ins *i, E *e)
 	case Osar:
 		/* a count above 63 traps, and QBE says the amount is taken
 		 * modulo the width of the type: mask it (31 for w, 63 for l) */
+		assert(KBASE(k) == 0);
 		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
 		fprintf(f, "\tmov r%d, r%d\n", SRN, a1);
 		fprintf(f, "\tandi r%d, #%d\n", SRN, k == Kw ? 31 : 63);
@@ -608,6 +707,17 @@ emitins(Ins *i, E *e)
 			fprintf(f, "\tsxtw r%d\n", to);
 		return;
 
+	case Oneg:
+		/* Float negation is lowered to a bit flip in isel. Integer
+		 * negation is 0 - x, which needs no separate instruction. */
+		assert(KBASE(k) == 0);
+		assert(isreg(i->arg[0]));
+		fprintf(f, "\tzero r%d\n\tsub r%d, r%d\n", SRN, SRN, a0);
+		movreg(to, SRN, f);
+		if (k == Kw)
+			fprintf(f, "\tsxtw r%d\n", to);
+		return;
+
 	case Oreqz:
 	case Ornez:
 		/* to = (x == 0): x and -x always have the top bit set together
@@ -618,6 +728,7 @@ emitins(Ins *i, E *e)
 		 * not. Using `to` itself as the operand here zeroed `to` first and
 		 * then computed `to - to`, which is always 0 -- i.e. every ``x == 0``
 		 * whose operand was not already in `to` came out true. */
+		assert(KBASE(k) == 0);
 		assert(isreg(i->arg[0]));
 		b = (a0 == to) ? SRN : a0;
 		if (b == SRN)
@@ -642,6 +753,7 @@ emitins(Ins *i, E *e)
 	case Ocultl:
 		/* cmp/cmps write -1/0/+1 into a third register: keep the sign
 		 * and then make it 0/1 */
+		assert(KBASE(k) == 0);
 		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
 		fprintf(f, "\t%s r%d, r%d, r%d\n",
 			i->op == Ocsltl ? "cmps" : "cmp", to, a0, a1);
@@ -650,12 +762,14 @@ emitins(Ins *i, E *e)
 		return;
 
 	case Oextsw:
+		assert(KBASE(k) == 0);
 		assert(isreg(i->arg[0]));
 		movreg(to, a0, f);
 		fprintf(f, "\tsxtw r%d\n", to);
 		return;
 
 	case Oextuw:
+		assert(KBASE(k) == 0);
 		assert(isreg(i->arg[0]));
 		movreg(to, a0, f);
 		fprintf(f, "\tuxtw r%d\n", to);
@@ -665,6 +779,7 @@ emitins(Ins *i, E *e)
 	case Oextub:
 	case Oextsh:
 	case Oextuh:
+		assert(KBASE(k) == 0);
 		assert(isreg(i->arg[0]));
 		movreg(to, a0, f);
 		fprintf(f, "\tshli r%d, #%d\n", to, i->op <= Oextub ? 56 : 48);
@@ -680,12 +795,33 @@ emitins(Ins *i, E *e)
 	case Oloaduh:
 	case Oloadsw:
 	case Oloaduw:
+		if (k == Kd) {
+			assert(i->op == Oload);
+			assert(isreg(i->to));
+			b = memop(i->arg[0], e, &o);
+			fprintf(f, "\trmf f%d, ", FRN(i->to.val));
+			prmem(b, o, f);
+			fputc('\n', f);
+			return;
+		}
+		assert(KBASE(k) == 0);
 		b = memop(i->arg[0], e, &o);
 		fprintf(f, "\t%s r%d, ", ldname(i->op, k), to);
 		prmem(b, o, f);
 		fputc('\n', f);
 		if (i->op == Oloaduw && k == Kw)
 			fprintf(f, "\tsxtw r%d\n", to);
+		return;
+
+	case Ostores:
+		die("artisa: single-precision floating point is not supported");
+
+	case Ostored:
+		assert(isreg(i->arg[0]));
+		b = memop(i->arg[1], e, &o);
+		fprintf(f, "\twmf f%d, ", FRN(i->arg[0].val));
+		prmem(b, o, f);
+		fputc('\n', f);
 		return;
 
 	case Ostoreb:
@@ -705,6 +841,68 @@ emitins(Ins *i, E *e)
 	case Ocopy:
 		if (req(i->to, i->arg[0]) || req(i->to, R) || req(i->arg[0], R))
 			return;
+		if (KBASE(k) == 1) {
+			int fto, fa0;
+
+			assert(k == Kd);
+			switch (rtype(i->to)) {
+			case RSlot:
+				/* a store into the frame; stage in f31 when the
+				 * source is not already in a float register */
+				switch (rtype(i->arg[0])) {
+				case RCon:
+					ldcon(&e->fn->con[i->arg[0].val], k, FRSCRN, e);
+					break;
+				case RSlot:
+				case RMem:
+					b = memop(i->arg[0], e, &o);
+					fprintf(f, "\trmf f%d, ", FRSCRN);
+					prmem(b, o, f);
+					fputc('\n', f);
+					break;
+				case RTmp:
+					assert(isreg(i->arg[0]));
+					fa0 = FRN(i->arg[0].val);
+					b = memop(i->to, e, &o);
+					fprintf(f, "\twmf f%d, ", fa0);
+					prmem(b, o, f);
+					fputc('\n', f);
+					return;
+				default:
+					die("artisa: unsupported copy source");
+				}
+				b = memop(i->to, e, &o);
+				fprintf(f, "\twmf f%d, ", FRSCRN);
+				prmem(b, o, f);
+				fputc('\n', f);
+				return;
+			case RTmp:
+				assert(isreg(i->to));
+				fto = FRN(i->to.val);
+				switch (rtype(i->arg[0])) {
+				case RCon:
+					ldcon(&e->fn->con[i->arg[0].val], k, fto, e);
+					return;
+				case RSlot:
+				case RMem:
+					b = memop(i->arg[0], e, &o);
+					fprintf(f, "\trmf f%d, ", fto);
+					prmem(b, o, f);
+					fputc('\n', f);
+					return;
+				case RTmp:
+					assert(isreg(i->arg[0]));
+					fa0 = FRN(i->arg[0].val);
+					fmovreg(fto, fa0, f);
+					return;
+				default:
+					die("artisa: unsupported copy source");
+				}
+			default:
+				die("artisa: unsupported copy destination");
+			}
+		}
+		assert(KBASE(k) == 0);
 		switch (rtype(i->to)) {
 		case RSlot:
 			/* a store into the frame */
@@ -788,12 +986,153 @@ emitins(Ins *i, E *e)
 
 	case Oswap:
 		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		if (KBASE(k) == 1) {
+			int x, y;
+
+			assert(k == Kd);
+			x = FRN(i->arg[0].val);
+			y = FRN(i->arg[1].val);
+			fprintf(f,
+				"\tfmov f%d, f%d\n"
+				"\tfmov f%d, f%d\n"
+				"\tfmov f%d, f%d\n",
+				FRSCRN, x, x, y, y, FRSCRN);
+			return;
+		}
 		fprintf(f,
 			"\tmov r%d, r%d\n"
 			"\tmov r%d, r%d\n"
 			"\tmov r%d, r%d\n",
 			SRN, a0, a0, a1, a1, SRN);
 		return;
+
+	case Ocast:
+		if (k == Kd) {
+			assert(isreg(i->to) && isreg(i->arg[0]));
+			fprintf(f, "\tfmbrf f%d, r%d\n",
+				FRN(i->to.val), ARN(i->arg[0].val));
+			return;
+		}
+		if (k == Kl) {
+			assert(isreg(i->to) && isreg(i->arg[0]));
+			fprintf(f, "\tfmbfr r%d, f%d\n",
+				ARN(i->to.val), FRN(i->arg[0].val));
+			return;
+		}
+		die("artisa: single-precision floating point is not supported");
+
+	case Oexts:
+	case Ostosi:
+	case Ostoui:
+		die("artisa: single-precision floating point is not supported");
+
+	case Odtosi:
+		assert(KBASE(k) == 0);
+		assert(isreg(i->arg[0]));
+		fprintf(f, "\tfcdls r%d, f%d\n", to, FRN(i->arg[0].val));
+		if (k == Kw)
+			fprintf(f, "\tsxtw r%d\n", to);
+		return;
+
+	case Odtoui:
+		assert(KBASE(k) == 0);
+		assert(isreg(i->arg[0]));
+		fprintf(f, "\tfcdl r%d, f%d\n", to, FRN(i->arg[0].val));
+		if (k == Kw)
+			fprintf(f, "\tsxtw r%d\n", to);
+		return;
+
+	case Oswtof:
+		assert(k == Kd);
+		assert(isreg(i->arg[0]));
+		fprintf(f, "\tfclsd f%d, r%d\n",
+			FRN(i->to.val), ARN(i->arg[0].val));
+		return;
+
+	case Ouwtof:
+		assert(k == Kd);
+		assert(isreg(i->arg[0]));
+		fprintf(f, "\tmov r%d, r%d\n\tuxtw r%d\n",
+			SRN, ARN(i->arg[0].val), SRN);
+		fprintf(f, "\tfcld f%d, r%d\n", FRN(i->to.val), SRN);
+		return;
+
+	case Osltof:
+		assert(k == Kd);
+		assert(isreg(i->arg[0]));
+		fprintf(f, "\tfclsd f%d, r%d\n",
+			FRN(i->to.val), ARN(i->arg[0].val));
+		return;
+
+	case Oultof:
+		assert(k == Kd);
+		assert(isreg(i->arg[0]));
+		fprintf(f, "\tfcld f%d, r%d\n",
+			FRN(i->to.val), ARN(i->arg[0].val));
+		return;
+
+	case Oceqs:
+	case Ocges:
+	case Ocgts:
+	case Ocles:
+	case Oclts:
+	case Ocnes:
+	case Ocos:
+	case Ocuos:
+		die("artisa: single-precision floating point is not supported");
+
+	case Oceqd:
+	case Ocged:
+	case Ocgtd:
+	case Ocled:
+	case Ocltd:
+	case Ocned:
+	case Ocod:
+	case Ocuod: {
+		int fa, fb;
+
+		assert(KBASE(k) == 0);
+		assert(isreg(i->arg[0]) && isreg(i->arg[1]));
+		fa = FRN(i->arg[0].val);
+		fb = FRN(i->arg[1].val);
+		switch (i->op) {
+		case Oceqd:
+			fprintf(f, "\tfeq r%d, f%d, f%d\n", to, fa, fb);
+			break;
+		case Ocned:
+			fprintf(f, "\tfeq r%d, f%d, f%d\n\txori r%d, #1\n",
+				to, fa, fb, to);
+			break;
+		case Ocltd:
+			fprintf(f, "\tflt r%d, f%d, f%d\n", to, fa, fb);
+			break;
+		case Ocgtd:
+			fprintf(f, "\tflt r%d, f%d, f%d\n", to, fb, fa);
+			break;
+		case Ocled:
+			fprintf(f, "\tfle r%d, f%d, f%d\n", to, fa, fb);
+			break;
+		case Ocged:
+			fprintf(f, "\tfle r%d, f%d, f%d\n", to, fb, fa);
+			break;
+		case Ocod:
+			fprintf(f,
+				"\tfeq r%d, f%d, f%d\n"
+				"\tfeq r%d, f%d, f%d\n"
+				"\tand r%d, r%d\n",
+				to, fa, fa, SRN, fb, fb, to, SRN);
+			break;
+		case Ocuod:
+			fprintf(f,
+				"\tfeq r%d, f%d, f%d\n"
+				"\tfeq r%d, f%d, f%d\n"
+				"\tand r%d, r%d\n"
+				"\txori r%d, #1\n",
+				to, fa, fa, SRN, fb, fb, to, SRN, to);
+			break;
+		}
+		return;
+	}
 
 	case Osalloc:
 		die("artisa: dynamic stack allocation is not supported");
@@ -853,7 +1192,12 @@ artisa_emitfn(Fn *fn, FILE *f)
 		fprintf(f, "\taddi r31, #-%d\n", e.fsz);
 	for (pr=artisa_csave, off=0; *pr>=0; pr++)
 		if (fn->reg & BIT(*pr)) {
-			fprintf(f, "\twmd r%d, [r31, #%d]\n", ARN(*pr), off);
+			if (*pr >= F0)
+				fprintf(f, "\twmf f%d, [r%d, #%d]\n",
+					FRN(*pr), SPN, off);
+			else
+				fprintf(f, "\twmd r%d, [r%d, #%d]\n",
+					ARN(*pr), SPN, off);
 			off += 8;
 		}
 
@@ -870,8 +1214,12 @@ artisa_emitfn(Fn *fn, FILE *f)
 		case Jret0:
 			for (pr=artisa_csave, off=0; *pr>=0; pr++)
 				if (fn->reg & BIT(*pr)) {
-					fprintf(f, "\trmd r%d, [r31, #%d]\n",
-						ARN(*pr), off);
+					if (*pr >= F0)
+						fprintf(f, "\trmf f%d, [r%d, #%d]\n",
+							FRN(*pr), SPN, off);
+					else
+						fprintf(f, "\trmd r%d, [r%d, #%d]\n",
+							ARN(*pr), SPN, off);
 					off += 8;
 				}
 			if (e.fsz)

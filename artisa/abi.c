@@ -2,12 +2,12 @@
 
 /* ArtISA ABI lowering.
  *
- * The calling convention is FEASIBILITY.md 5.2: arguments 1-6 arrive in
- * r10-r15, the return value comes back in r0, and nothing else crosses a call
- * boundary in a register. There is no floating point (nfpr is 0), no struct
- * passing, no varargs and no environment pointer, so everything that would need
- * one of those dies here rather than reaching the instruction selector with a
- * class it cannot represent.
+ * The calling convention is FEASIBILITY.md 5.2, extended to the float bank:
+ * arguments 1-6 arrive in r10-r15 (integers) or f10-f15 (doubles), the return
+ * value comes back in r0 or f0, and nothing else crosses a call boundary in a
+ * register. Only double precision exists, so class Ks is rejected by name
+ * rather than mis-emitted. Struct passing, varargs and an environment pointer
+ * are still not supported and die here.
  */
 
 typedef struct Class Class;
@@ -18,38 +18,56 @@ struct Class {
 };
 
 /* Calls and returns carry their register usage in the RCall ref, laid out the
- * way QBE expects: two bits for the number of GP return values, four bits (at
- * offset 4) for the number of GP arguments. There is no FPR field to fill.
+ * way QBE expects:
+ *
+ *   bits 0..1    GP return values (0 or 1)
+ *   bits 2..3    FP return values (0 or 1)
+ *   bits 4..7    GP arguments passed (0..6)
+ *   bits 8..11   FP arguments passed (0..6)
  */
 bits
 artisa_retregs(Ref r, int p[2])
 {
+	bits b;
+	int ngp, nfp;
+
 	assert(rtype(r) == RCall);
+	ngp = r.val & 3;
+	nfp = (r.val >> 2) & 3;
 	if (p) {
-		p[0] = r.val & 3;
-		p[1] = 0;
+		p[0] = ngp;
+		p[1] = nfp;
 	}
-	if ((r.val & 3) == 0)
-		return 0;
-	return BIT(R0);
+	b = 0;
+	while (ngp--)
+		b |= BIT(R0);
+	while (nfp--)
+		b |= BIT(F0);
+	return b;
 }
 
 bits
 artisa_argregs(Ref r, int p[2])
 {
 	bits b;
-	int n;
+	int ngp, nfp;
 
 	assert(rtype(r) == RCall);
-	n = (r.val >> 4) & 15;
+	ngp = (r.val >> 4) & 15;
+	nfp = (r.val >> 8) & 15;
 	if (p) {
-		p[0] = n;
-		p[1] = 0;
+		p[0] = ngp;
+		p[1] = nfp;
 	}
-	if (n > 6)
+	if (ngp > 6)
 		die("artisa: more than 6 arguments in a call");
-	for (b=0; n--; )
-		b |= BIT(R10+n);
+	if (nfp > 6)
+		die("artisa: more than 6 floating-point arguments in a call");
+	b = 0;
+	while (ngp--)
+		b |= BIT(R10+ngp);
+	while (nfp--)
+		b |= BIT(F10+nfp);
 	return b;
 }
 
@@ -63,23 +81,40 @@ artisa_memargs(int op)
 	return 0;
 }
 
-/* Classes of the argument list [i0, i1) of a parameter list or a call. This is
- * rv64's argsclass with every float, struct, vararg and env case removed: what
- * is left is a running index into r10-r15.
+/* Classes of the argument list [i0, i1) of a parameter list or a call. Each
+ * bank has its own six argument registers, but the total is still capped at
+ * six so the old "more than six arguments" boundary stays where it was.
  */
 static void
-argsclass(Ins *i0, Ins *i1, Class *carg, int *pnp)
+argsclass(Ins *i0, Ins *i1, Class *carg, int *pnp, int *pfp)
 {
 	Class *c;
 	Ins *i;
-	int n;
+	int ngp, nfp;
 
-	for (i=i0, c=carg, n=0; i<i1; i++, c++) {
+	ngp = 0;
+	nfp = 0;
+	for (i=i0, c=carg; i<i1; i++, c++) {
 		switch (i->op) {
 		case Opar:
 		case Oarg:
-			*c = (Class){i->cls, R10+n};
-			n++;
+			if (i->cls == Ks)
+				die("artisa: single-precision floating point is not supported");
+			if (KBASE(i->cls) == 1) {
+				if (nfp >= 6)
+					die("artisa: more than 6 floating-point arguments");
+				*c = (Class){i->cls, F10+nfp};
+				nfp++;
+			} else {
+				if (i->cls != Kw && i->cls != Kl)
+					die("artisa: unsupported argument class");
+				if (ngp >= 6)
+					die("artisa: more than 6 arguments");
+				*c = (Class){i->cls, R10+ngp};
+				ngp++;
+			}
+			if (ngp + nfp > 6)
+				die("artisa: more than 6 arguments");
 			break;
 		case Oparc:
 		case Oargc:
@@ -92,9 +127,8 @@ argsclass(Ins *i0, Ins *i1, Class *carg, int *pnp)
 				optab[i->op].name);
 		}
 	}
-	if (n > 6)
-		die("artisa: more than 6 arguments");
-	*pnp = n;
+	*pnp = ngp;
+	*pfp = nfp;
 }
 
 /* Lower the parameter list at the start of fn->start. The caller has found the
@@ -105,27 +139,28 @@ selpar(Fn *fn, Ins *i0, Ins *i1)
 {
 	Class *ca, *c;
 	Ins *i;
-	int n;
+	int ngp, nfp, cty;
 
 	ca = alloc((i1-i0) * sizeof ca[0]);
-	argsclass(i0, i1, ca, &n);
+	argsclass(i0, i1, ca, &ngp, &nfp);
+	cty = (nfp << 8) | (ngp << 4);
 
 	/* the live-in set at the head of the function is exactly the argument
 	 * registers: spill asserts on it. */
-	fn->reg = artisa_argregs(CALL(n<<4), 0);
+	fn->reg = artisa_argregs(CALL(cty), 0);
 
 	curi = &insb[NIns];
 	for (i=i0, c=ca; i<i1; i++, c++)
 		emit(Ocopy, c->cls, i->to, TMP(c->reg), R);
 }
 
-/* `ret %x` becomes `copy r0, %x` plus a bare Jret0, which is what tells the
- * register allocator that r0 survives the edge.
+/* `ret %x` becomes `copy r0/f0, %x` plus a bare Jret0, which is what tells
+ * the register allocator that the return register survives the edge.
  */
 static void
 selret(Blk *b)
 {
-	int j;
+	int j, k, cty;
 	Ref r;
 
 	j = b->jmp.type;
@@ -133,13 +168,20 @@ selret(Blk *b)
 		return;
 	if (j == Jretc)
 		die("artisa: returning structs by value is not supported");
-	if (j == Jrets || j == Jretd)
-		die("artisa: floating point returns are not supported");
-	assert(j == Jretw || j == Jretl);
+	k = j - Jretw;
+	if (k == Ks)
+		die("artisa: single-precision floating point is not supported");
 	r = b->jmp.arg;
-	emit(Ocopy, j - Jretw, TMP(R0), r, R);
+	if (k == Kd) {
+		emit(Ocopy, k, TMP(F0), r, R);
+		cty = 1 << 2;
+	} else if (k == Kw || k == Kl) {
+		emit(Ocopy, k, TMP(R0), r, R);
+		cty = 1;
+	} else
+		die("artisa: unsupported return class");
 	b->jmp.type = Jret0;
-	b->jmp.arg = CALL(1);
+	b->jmp.arg = CALL(cty);
 }
 
 /* Lower one call and the Oarg instructions in front of it.
@@ -152,22 +194,29 @@ selcall(Ins *i0, Ins *i1)
 {
 	Class *ca, *c;
 	Ins *i;
-	int n, cty;
+	int ngp, nfp, rty, cty;
 
 	ca = alloc((i1-i0) * sizeof ca[0]);
-	argsclass(i0, i1, ca, &n);
+	argsclass(i0, i1, ca, &ngp, &nfp);
 	if (!req(i1->arg[1], R))
 		die("artisa: struct return values are not supported");
-	if (i1->cls != Kw && i1->cls != Kl)
-		die("artisa: floating point call results are not supported");
-	cty = n << 4 | 1;
+	if (i1->cls == Ks)
+		die("artisa: single-precision floating point is not supported");
+	if (i1->cls == Kd) {
+		emit(Ocopy, i1->cls, i1->to, TMP(F0), R);
+		rty = 1 << 2;
+	} else if (i1->cls == Kw || i1->cls == Kl) {
+		emit(Ocopy, i1->cls, i1->to, TMP(R0), R);
+		rty = 1;
+	} else
+		die("artisa: unsupported call result class");
+	cty = (nfp << 8) | (ngp << 4) | rty;
 	/* The copy is emitted even when the result is discarded (i1->to is
 	 * then R, and the emitter writes nothing): spill.c finds the window in
 	 * which a call's argument registers are live in the run of register
 	 * copies after the call (dopm(), keyed on `(i-1)->op == Ocall`), so a
 	 * call followed by no copy leaves r10-r15 unmarked -- "dead reg" in
 	 * spill.c:439. Every other target emits it unconditionally too. */
-	emit(Ocopy, i1->cls, i1->to, TMP(R0), R);
 	emit(Ocall, 0, R, i1->arg[0], CALL(cty));
 	for (i=i0, c=ca; i<i1; i++, c++)
 		emit(Ocopy, c->cls, TMP(c->reg), i->arg[0], R);
